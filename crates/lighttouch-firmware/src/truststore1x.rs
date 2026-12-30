@@ -81,11 +81,20 @@ pub fn normalized_subject(certificate: &[u8]) -> Result<Vec<u8>> {
 
 /// Adds (or replaces) `certificate` as an anchor in the SQLite trust store at `store`, a host file.
 pub fn add_anchor_to_file(certificate: &[u8], store: &std::path::Path) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::{Connection, OpenFlags, config::DbConfig};
     let subject = normalized_subject(certificate)?;
     let name = store.display().to_string();
     let db = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| crate::unsupported!("{name}: not a trust store"))?;
+    // The guest wrote this database: none of its triggers, views or schema functions may run on the host.
+    for (option, on) in [
+        (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
+        (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
+    ] {
+        db.set_db_config(option, on).map_err(|e| crate::unsupported!("{name}: {e}"))?;
+    }
     let mut stmt = db
         .prepare("INSERT OR REPLACE INTO tsettings(sha1,subj,tset,data) VALUES(?,?,?,?)")
         .map_err(|_| crate::unsupported!("{name}: no tsettings table"))?;
@@ -169,9 +178,16 @@ mod tests {
     #[test]
     fn the_empty_settings_are_the_stock_rows() {
         let text = std::str::from_utf8(EMPTY_SETTINGS).unwrap();
-        assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple Computer//"));
+        assert!(
+            text.starts_with(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple Computer//"
+            )
+        );
         assert!(text.ends_with("<array/>\n</plist>\n"));
-        assert_eq!(plist::Value::from_reader(std::io::Cursor::new(EMPTY_SETTINGS)).unwrap(), plist::Value::Array(vec![]));
+        assert_eq!(
+            plist::Value::from_reader(std::io::Cursor::new(EMPTY_SETTINGS)).unwrap(),
+            plist::Value::Array(vec![])
+        );
     }
 
     /// addsAnAnchorRowAsTheStockRowsAre, inside a volume: one row per certificate, the stock rows' columns.
@@ -210,6 +226,25 @@ mod tests {
         assert_eq!(tset.as_slice(), EMPTY_SETTINGS);
         assert_eq!(*data, cert);
         assert_eq!(sha1_hex(&cert).len(), 40);
+    }
+
+    #[test]
+    fn a_guest_trigger_does_not_run() {
+        let host = std::env::temp_dir().join(format!("lt-ts-trigger-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&host);
+        let db = rusqlite::Connection::open(&host).unwrap();
+        db.execute_batch(
+            "CREATE TABLE tsettings(sha1 BLOB,subj BLOB,tset BLOB,data BLOB,PRIMARY KEY(sha1));
+             CREATE TABLE ran(x);
+             CREATE TRIGGER t AFTER INSERT ON tsettings BEGIN INSERT INTO ran VALUES(1); END;",
+        )
+        .unwrap();
+        add_anchor_to_file(&certificate(), &host).unwrap();
+        let count =
+            |table: &str| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count("tsettings"), count("ran")), (1, 0));
+        drop(db);
+        let _ = std::fs::remove_file(&host);
     }
 
     #[test]
